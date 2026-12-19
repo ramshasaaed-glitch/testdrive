@@ -1,0 +1,169 @@
+name: VNC macOS (Experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: "Install karne wali apps (space se alag, Homebrew naam, jaise: vlc iterm2)"
+        required: false
+        default: ""
+
+jobs:
+  remote:
+    runs-on: macos-15   # pinned version, macos-latest ki tarah badalta nahi
+    timeout-minutes: 60
+
+    steps:
+      - name: Check Secrets
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          MAC_PASS: ${{ secrets.MAC_PASSWORD }}
+        run: |
+          if [ -z "$TS_KEY" ]; then
+            echo "ERROR: TAILSCALE_AUTH_KEY secret set nahi hai."
+            exit 1
+          fi
+          if [ -z "$MAC_PASS" ]; then
+            echo "ERROR: MAC_PASSWORD secret set nahi hai."
+            exit 1
+          fi
+          if [ "${#MAC_PASS}" -ne 8 ]; then
+            echo "ERROR: MAC_PASSWORD bilkul 8 characters ka hona chahiye (legacy VNC ki limit)."
+            exit 1
+          fi
+          echo "Secrets OK."
+
+      - name: Install and Connect Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          brew install tailscale
+          BREW_BIN="$(brew --prefix)/bin"
+
+          # Tailscale daemon background mein chalao
+          sudo nohup "$BREW_BIN/tailscaled" > /tmp/tailscaled.log 2>&1 &
+          sleep 8
+
+          sudo "$BREW_BIN/tailscale" up --authkey="$TS_KEY" --accept-dns=false --hostname="gh-mac-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          TS_IP=""
+          for i in $(seq 1 10); do
+            TS_IP="$("$BREW_BIN/tailscale" ip -4 | head -n1 || true)"
+            if [ -n "$TS_IP" ]; then break; fi
+            sleep 5
+          done
+
+          if [ -z "$TS_IP" ]; then
+            echo "Tailscale IP assigned nahi hui. Log:"
+            tail -n 30 /tmp/tailscaled.log || true
+            exit 1
+          fi
+          echo "Tailscale IP: $TS_IP"
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+
+      - name: Install My Apps
+        env:
+          APPS: ${{ inputs.apps }}
+        run: |
+          if [ -z "$(echo "$APPS" | tr -d '[:space:],')" ]; then
+            echo "Koi app list nahi di, skip."
+            exit 0
+          fi
+
+          FAILED=""
+          TOTAL=0
+          for app in $(echo "$APPS" | tr ',' ' '); do
+            TOTAL=$((TOTAL + 1))
+            echo "=== Installing: $app ==="
+            # Pehle cask (GUI app), phir normal formula
+            if brew install --cask "$app" || brew install "$app"; then
+              echo "OK: $app"
+            else
+              echo "FAILED: $app"
+              FAILED="$FAILED $app"
+            fi
+          done
+
+          echo "=== Install summary ==="
+          echo "Total: $TOTAL | Failed apps:${FAILED:- none}"
+          exit 0
+
+      - name: Enable Screen Sharing (VNC)
+        env:
+          MAC_PASS: ${{ secrets.MAC_PASSWORD }}
+        run: |
+          # Mac ko sone se roko
+          nohup caffeinate -d -i -s > /dev/null 2>&1 &
+
+          # Purani stop file hata do
+          rm -f /tmp/stop
+
+          # Password secret se aata hai, GitHub log mein khud mask kar deta hai
+          echo "MAC_PASS=$MAC_PASS" >> "$GITHUB_ENV"
+
+          sudo dscl . -passwd /Users/runner "$MAC_PASS"
+          echo "dscl passwd rc=$?"
+          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$MAC_PASS" -admin
+          echo "sysadminctl addUser rc=$?"
+
+          USERS_OK=""
+          for u in runner vncuser; do
+            if dscl . -authonly "$u" "$MAC_PASS" > /dev/null 2>&1; then
+              USERS_OK="$USERS_OK $u"
+            fi
+          done
+          USERS_OK="${USERS_OK# }"
+          echo "Kaam karne wale usernames: ${USERS_OK:-koi nahi}"
+          echo "MAC_USERS=${USERS_OK:-none}" >> "$GITHUB_ENV"
+
+          KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+
+          LISTENING=0
+          for attempt in $(seq 1 4); do
+            echo "VNC setup attempt $attempt/4"
+
+            sudo "$KICK" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -restart -agent
+            echo "kickstart rc=$?"
+
+            # Legacy VNC password (RealVNC, TightVNC jaise viewers ke liye)
+            sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$MAC_PASS"
+            echo "kickstart legacy rc=$?"
+
+            if [ "$attempt" -ge 2 ]; then
+              # Backup tareeqa: Screen Sharing service seedha on karo
+              sudo launchctl enable system/com.apple.screensharing || true
+              sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
+              sudo launchctl kickstart -k system/com.apple.screensharing || true
+            fi
+
+            for j in $(seq 1 8); do
+              sleep 3
+              if nc -z -w 2 127.0.0.1 5900; then LISTENING=1; break; fi
+            done
+
+            if [ "$LISTENING" = "1" ]; then
+              echo "Port 5900 khul gaya (attempt $attempt)"
+              break
+            fi
+            echo "Port 5900 abhi band hai, dobara koshish..."
+          done
+
+          if [ "$LISTENING" != "1" ]; then
+            echo "WARNING: Port 5900 khula nahi. macOS ne VNC on karne se roka ho sakta hai."
+            sw_vers || true
+          fi
+
+      - name: Maintain Connection
+        run: |
+          echo "=== VNC ACCESS ==="
+          echo "Address: $TAILSCALE_IP:5900"
+          echo "Username: $MAC_USERS (inme se koi ek likhein)"
+          echo "Password: (aapka MAC_PASSWORD secret)"
+          echo "Band karne ke liye: Mac par 'touch /tmp/stop' chalayein ya Actions mein Cancel dabayein"
+          echo "=================="
+
+          while [ ! -f /tmp/stop ]; do
+            echo "[$(date)] macOS VNC Active"
+            sleep 60
+          done
+          echo "Stop file mili, job band ho rahi hai."
