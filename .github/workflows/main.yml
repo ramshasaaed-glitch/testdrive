@@ -101,10 +101,9 @@ jobs:
           # Password secret se aata hai, GitHub log mein khud mask kar deta hai
           echo "MAC_PASS=$MAC_PASS" >> "$GITHUB_ENV"
 
-          sudo dscl . -passwd /Users/runner "$MAC_PASS"
-          echo "dscl passwd rc=$?"
-          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$MAC_PASS" -admin
-          echo "sysadminctl addUser rc=$?"
+          # runner user ka purana password pata nahi hota, isliye ye fail ho sakta hai (normal hai)
+          sudo dscl . -passwd /Users/runner "$MAC_PASS" || echo "runner password change nahi hua (normal), vncuser use hoga"
+          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$MAC_PASS" -admin || echo "vncuser create fail hua rc=$?"
 
           USERS_OK=""
           for u in runner vncuser; do
@@ -116,18 +115,23 @@ jobs:
           echo "Kaam karne wale usernames: ${USERS_OK:-koi nahi}"
           echo "MAC_USERS=${USERS_OK:-none}" >> "$GITHUB_ENV"
 
+          if [ -z "$USERS_OK" ]; then
+            echo "ERROR: Koi bhi user login ke qabil nahi bana. Job band kar raha hoon taake minutes zaya na hon."
+            exit 1
+          fi
+
           KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
 
           LISTENING=0
           for attempt in $(seq 1 4); do
             echo "VNC setup attempt $attempt/4"
 
-            sudo "$KICK" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -restart -agent
-            echo "kickstart rc=$?"
+            sudo "$KICK" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -restart -agent || echo "kickstart fail rc=$?"
 
             # Legacy VNC password (RealVNC, TightVNC jaise viewers ke liye)
-            sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$MAC_PASS"
-            echo "kickstart legacy rc=$?"
+            sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$MAC_PASS" || echo "kickstart legacy fail rc=$?"
+            # Legacy password lagne ke liye agent dobara restart
+            sudo "$KICK" -restart -agent || echo "kickstart restart fail rc=$?"
 
             if [ "$attempt" -ge 2 ]; then
               # Backup tareeqa: Screen Sharing service seedha on karo
